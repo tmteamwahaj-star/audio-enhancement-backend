@@ -216,6 +216,56 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'audio-enhancement-demo-backend' });
 });
 
+// --- Real authentication (register / login) ---
+// Passwords are hashed with scrypt + per-user salt; never stored plain.
+// Tokens are HMAC-signed. Users persist in users.json next to server.js.
+// NOTE: on free hosting without a volume this file resets on redeploy.
+const crypto = require('crypto');
+const USERS_FILE = path.join(__dirname, 'users.json');
+const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString('hex');
+function loadUsers() {
+  try { return JSON.parse(fs.readFileSync(USERS_FILE, 'utf8')); } catch { return []; }
+}
+function saveUsers(users) { fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2)); }
+function hashPassword(password, salt) {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+function makeToken(user) {
+  const payload = Buffer.from(JSON.stringify({ sub: user.id, email: user.email, name: user.name, exp: Date.now() + 7 * 24 * 3600 * 1000 })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+const authHits = new Map();
+function authRateLimit(req, res, next) {
+  const now = Date.now(); const key = req.ip || 'unknown';
+  const hits = (authHits.get(key) || []).filter((t) => now - t < 10 * 60 * 1000);
+  if (hits.length >= 20) return res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+  hits.push(now); authHits.set(key, hits); next();
+}
+app.post('/api/auth/register', authRateLimit, (req, res) => {
+  const { name, email, password } = req.body || {};
+  if (!name || !email || !password) return res.status(400).json({ error: 'Name, email and password are required.' });
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (String(password).length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  const users = loadUsers();
+  const normEmail = String(email).trim().toLowerCase();
+  if (users.some((u) => u.email === normEmail)) return res.status(409).json({ error: 'An account with this email already exists. Please log in.' });
+  const salt = crypto.randomBytes(16).toString('hex');
+  const user = { id: crypto.randomUUID(), name: String(name).trim(), email: normEmail, salt, hash: hashPassword(String(password), salt), createdAt: new Date().toISOString() };
+  users.push(user); saveUsers(users);
+  res.status(201).json({ token: makeToken(user), user: { name: user.name, email: user.email } });
+});
+app.post('/api/auth/login', authRateLimit, (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) return res.status(400).json({ error: 'Email and password are required.' });
+  const users = loadUsers();
+  const user = users.find((u) => u.email === String(email).trim().toLowerCase());
+  if (!user || hashPassword(String(password), user.salt) !== user.hash) {
+    return res.status(401).json({ error: 'Incorrect email or password.' });
+  }
+  res.json({ token: makeToken(user), user: { name: user.name, email: user.email } });
+});
+
 // Contract used by the Studio Audio Enhancement page:
 // Request:  multipart/form-data, field "audio" = file,
 //           field "options" = JSON string of the four toggles.
